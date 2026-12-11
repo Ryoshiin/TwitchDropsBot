@@ -12,7 +12,20 @@ using TwitchDropsBot.Core.Platform.Shared.Helpers;
 using TwitchDropsBot.Core.Platform.Shared.Services.Extensions;
 using TwitchDropsBot.Core.Platform.Shared.Settings;
 
-using var singleInstance = new Mutex(true, "TwitchDropsBot.SingleInstance", out var isNewInstance);
+Mutex? singleInstance = null;
+var isNewInstance = true;
+
+try
+{
+    singleInstance = new Mutex(true, "TwitchDropsBot.SingleInstance", out isNewInstance);
+}
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+{
+    // Named mutexes are unavailable when running under a uid with no passwd entry (e.g. docker --user 568:568).
+    Console.Error.WriteLine($"Single-instance check unavailable, continuing without it: {ex.Message}");
+}
+
+using var singleInstanceLock = singleInstance;
 
 if (!isNewInstance)
 {
