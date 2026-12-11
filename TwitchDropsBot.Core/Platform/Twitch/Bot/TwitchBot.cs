@@ -32,6 +32,8 @@ public class TwitchBot : BaseBot<TwitchUser>
     private IOptionsMonitor<BotSettings> _botSettings;
     private List<string> _gamesToCheck;
     private readonly Dictionary<string, DateTime> _failedRewardCodeModals = new();
+    private readonly SemaphoreSlim _inventoryClaimLock = new(1, 1);
+    private readonly SemaphoreSlim _inventorySnapshotLock = new(1, 1);
 
     public TwitchBot(
         TwitchUser user,
@@ -110,6 +112,7 @@ public class TwitchBot : BaseBot<TwitchUser>
         BotUser.Status = BotStatus.Seeking;
 
         await CheckForClaim(inventory);
+        await RefreshInventoryAsync(claimRewards: false);
 
         var seedAttempted = false;
 
@@ -325,9 +328,52 @@ public class TwitchBot : BaseBot<TwitchUser>
         BotUser.Status = BotStatus.Watching;
         Logger.LogInformation(
             $"Current drop campaign: {campaign.Name} ({campaign.Game?.DisplayName}), watching {broadcaster.Login} | {broadcaster.Id}");
-        await WatchStreamAsync(broadcaster, dropCurrentRewardGroup, campaign);
+        try
+        {
+            await WatchStreamAsync(broadcaster, dropCurrentRewardGroup, campaign);
+        }
+        finally
+        {
+            await RefreshInventoryAsync(claimRewards: true);
+        }
 
         Logger.LogDebug("Loop ended");
+    }
+
+    public async Task RefreshInventoryAsync(bool claimRewards = false)
+    {
+        var refreshLock = claimRewards ? _inventoryClaimLock : _inventorySnapshotLock;
+
+        await refreshLock.WaitAsync();
+        try
+        {
+            var inventory = await BotUser.TwitchRepository.FetchInventoryDropsAsync();
+            if (inventory is null)
+            {
+                Logger.LogWarning("Inventory refresh returned null for {login}", BotUser.Login);
+                return;
+            }
+
+            if (claimRewards)
+            {
+                await CheckForClaim(inventory);
+                inventory = await BotUser.TwitchRepository.FetchInventoryDropsAsync() ?? inventory;
+            }
+
+            BotUser.Inventory = inventory;
+            Logger.LogDebug("Inventory refreshed: {campaigns} campaigns, {drops} drops, {earned} earned",
+                inventory.DropCampaignsInProgress?.Count ?? 0,
+                inventory.DropCampaignsInProgress?.Where(c => c is not null).Sum(c => c.TimeBasedDrops?.Count ?? 0) ?? 0,
+                inventory.EarnedDropRewards?.Edges?.Count ?? 0);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to refresh inventory");
+        }
+        finally
+        {
+            refreshLock.Release();
+        }
     }
 
     // Seed a single campaign for the given favourite game: find a live stream with drops
@@ -1124,65 +1170,69 @@ public class TwitchBot : BaseBot<TwitchUser>
 
     private async Task CheckForClaim(Inventory? inventory)
     {
-        if (inventory is null)
+        var plan = InventoryClaimPlanner.Create(inventory);
+
+        if (plan.SkippedDropCount > 0)
         {
-            return;
+            Logger.LogWarning(
+                "Skipped {count} time based drop(s) with missing claim state while checking claims",
+                plan.SkippedDropCount);
         }
 
         // For every timebased drop, check if it is claimed
-        foreach (var dropCampaignInProgress in inventory.DropCampaignsInProgress)
+        foreach (var claimableDrop in plan.Drops)
         {
-            if (dropCampaignInProgress.Self is not null && !dropCampaignInProgress.Self.IsAccountConnected)
+            var dropCampaignInProgress = claimableDrop.Campaign;
+            var timeBasedDrop = claimableDrop.Drop;
+            var dropSelf = timeBasedDrop.Self;
+
+            if (dropSelf is null)
             {
                 continue;
             }
-            
-            foreach (var timeBasedDrop in dropCampaignInProgress.TimeBasedDrops)
-            {
-                if (timeBasedDrop.Self is null)
-                {
-                    Logger.LogError("Self in TimeBasedDrop is null for {dropCampaignInProgress.Name}",
-                        dropCampaignInProgress.Name);
-                    return;
-                }
 
-                if (timeBasedDrop.Self.IsClaimed == false && timeBasedDrop.Self?.DropInstanceID != null)
+            var benefit = timeBasedDrop.BenefitEdges?.FirstOrDefault()?.Benefit;
+            var itemName = benefit?.Name ?? timeBasedDrop.Name ?? "Unknown item";
+            var itemImage = benefit?.ImageAssetURL ?? dropCampaignInProgress.Game?.BoxArtUrl ?? string.Empty;
+
+            try
+            {
+                var claimed = await BotUser.TwitchRepository.ClaimDropAsync(dropSelf.DropInstanceID);
+                if (claimed)
                 {
-                    try
-                    {
-                        var claimed = await BotUser.TwitchRepository.ClaimDropAsync(timeBasedDrop.Self.DropInstanceID);
-                        if (claimed)
-                        {
-                            timeBasedDrop.Self.IsClaimed = true;
-                            var isLastDrop = dropCampaignInProgress.TimeBasedDrops.All(d => d.Self?.IsClaimed == true);
-                            var gameName = dropCampaignInProgress.Game?.DisplayName ?? dropCampaignInProgress.Game?.Name ?? "Unknown Game";
-                            var itemName = timeBasedDrop.BenefitEdges.FirstOrDefault()?.Benefit.Name ?? timeBasedDrop.Name;
-                            var itemImage = timeBasedDrop.BenefitEdges.FirstOrDefault()?.Benefit.ImageAssetURL ?? dropCampaignInProgress.Game?.BoxArtUrl ?? string.Empty;
-                            var uniqueKey = $"twitch-{BotUser.Login}-{dropCampaignInProgress.Id}";
-                            await NotificationService.SendClaimNotification(BotUser, gameName, dropCampaignInProgress.Name, itemName, itemImage, uniqueKey, isLastDrop: isLastDrop);
-                        }
-                    }
-                    catch (Exception e)
-                    {
-                        var itemName = timeBasedDrop.BenefitEdges.FirstOrDefault()?.Benefit.Name ?? timeBasedDrop.Name;
-                        var itemImage = timeBasedDrop.BenefitEdges.FirstOrDefault()?.Benefit.ImageAssetURL ?? dropCampaignInProgress.Game?.BoxArtUrl ?? string.Empty;
-                        Logger.LogError(e, $"Failed to claim drop {itemName} for campaign {dropCampaignInProgress.Name}.");
-                        var message = $"Can't claim {itemName} for the campaign {dropCampaignInProgress.Name}. Twitch API error or account not linked.";
-                        await NotifyError("CLAIM ERROR", message, itemImage);
-                    }
-                    finally
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(20));
-                    }
+                    dropSelf.IsClaimed = true;
+                    var isLastDrop = dropCampaignInProgress.TimeBasedDrops
+                        ?.Where(d => d is not null)
+                        .All(d => d!.Self?.IsClaimed == true) ?? false;
+                    var gameName = dropCampaignInProgress.Game?.DisplayName ?? dropCampaignInProgress.Game?.Name ?? "Unknown Game";
+                    var uniqueKey = $"twitch-{BotUser.Login}-{dropCampaignInProgress.Id}";
+                    await NotificationService.SendClaimNotification(BotUser, gameName, dropCampaignInProgress.Name, itemName, itemImage, uniqueKey, isLastDrop: isLastDrop);
                 }
+            }
+            catch (Exception e)
+            {
+                Logger.LogError(e, $"Failed to claim drop {itemName} for campaign {dropCampaignInProgress.Name}.");
+                var message = $"Can't claim {itemName} for the campaign {dropCampaignInProgress.Name}. Twitch API error or account not linked.";
+                await NotifyError("CLAIM ERROR", message, itemImage);
+            }
+            finally
+            {
+                await Task.Delay(TimeSpan.FromSeconds(20));
             }
         }
 
-        var earnedDropRewardToClaim = inventory.EarnedDropRewards.Edges.Where(x => x.Node.Status != "CLAIMED").ToList();
-        
-        foreach (var earnedDropRewardEdge in earnedDropRewardToClaim)
+        foreach (var earnedDropReward in plan.EarnedRewards)
         {
-            var rewardId = earnedDropRewardEdge.Node.Id;
+            var rewardId = earnedDropReward.Id;
+            var item = earnedDropReward.Item;
+            var campaign = earnedDropReward.Campaign;
+
+            if (string.IsNullOrEmpty(rewardId) || item is null || campaign is null)
+            {
+                Logger.LogDebug("Skipping earned reward with missing id, item or campaign");
+                continue;
+            }
+
             if (_failedRewardCodeModals.TryGetValue(rewardId, out var failedTime))
             {
                 if (DateTime.UtcNow - failedTime < TimeSpan.FromHours(8))
@@ -1192,27 +1242,27 @@ public class TwitchBot : BaseBot<TwitchUser>
                 _failedRewardCodeModals.Remove(rewardId);
             }
 
-            if (earnedDropRewardEdge.Node.Item.DistributionType != DistributionType.CODE)
+            if (item.DistributionType != DistributionType.CODE)
             {
                 continue;
             }
-            
+
             try
             {
-                var rewardCampaignCode = await BotUser.TwitchRepository.RewardCodeModal(earnedDropRewardEdge.Node.Campaign.Id, rewardId);
-                Logger.LogInformation("Code {Code} rewarded for {ItemName}", rewardCampaignCode.Value, earnedDropRewardEdge.Node.Item.Name);
+                var rewardCampaignCode = await BotUser.TwitchRepository.RewardCodeModal(campaign.Id, rewardId);
+                Logger.LogInformation("Code {Code} rewarded for {ItemName}", rewardCampaignCode.Value, item.Name);
 
-                var gameName = earnedDropRewardEdge.Node.Campaign?.Game?.DisplayName ?? earnedDropRewardEdge.Node.Campaign?.Game?.Name ?? "Unknown Game";
-                var itemName = earnedDropRewardEdge.Node.Item?.Name ?? "Unknown Item";
-                var itemImage = earnedDropRewardEdge.Node.Item?.ThumbnailURL ?? earnedDropRewardEdge.Node.Campaign?.Game?.BoxArtUrl ?? string.Empty;
-                var uniqueKey = $"twitch-{BotUser.Login}-{earnedDropRewardEdge.Node.Campaign?.Id}";
-                await NotificationService.SendClaimNotification(BotUser, gameName, earnedDropRewardEdge.Node.Campaign?.Name ?? "Unknown Campaign", itemName, itemImage, uniqueKey, rewardCampaignCode.Value);
+                var gameName = campaign.Game?.DisplayName ?? campaign.Game?.Name ?? "Unknown Game";
+                var itemName = item.Name ?? "Unknown Item";
+                var itemImage = item.ThumbnailURL ?? campaign.Game?.BoxArtUrl ?? string.Empty;
+                var uniqueKey = $"twitch-{BotUser.Login}-{campaign.Id}";
+                await NotificationService.SendClaimNotification(BotUser, gameName, campaign.Name ?? "Unknown Campaign", itemName, itemImage, uniqueKey, rewardCampaignCode.Value);
             }
             catch (Exception e)
             {
                 _failedRewardCodeModals[rewardId] = DateTime.UtcNow;
-                var itemName = earnedDropRewardEdge.Node.Item?.Name ?? "Unknown Item";
-                var itemImage = earnedDropRewardEdge.Node.Item?.ThumbnailURL ?? earnedDropRewardEdge.Node.Campaign?.Game?.BoxArtUrl ?? string.Empty;
+                var itemName = item.Name ?? "Unknown Item";
+                var itemImage = item.ThumbnailURL ?? campaign.Game?.BoxArtUrl ?? string.Empty;
                 Logger.LogError(e, $"Failed to fetch reward code for {itemName}. Skipping for 8 hours.");
                 var message = $"Can't fetch reward code for {itemName}. Twitch API error. Claim skipped for 8 hours.";
                 await NotifyError("CLAIM ERROR", message, itemImage);
